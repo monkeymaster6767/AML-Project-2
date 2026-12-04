@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual env
+.venv/
+venv/
+
+# Data (large files downloaded from Kaggle)
+data/train.pkl
+data/test.pkl
+data/*.pkl
+
+# Submissions & artifacts
+submissions/
+*.csv
+!data/sample.csv
+
+# Model checkpoints
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

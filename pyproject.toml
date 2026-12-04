@@ -1,0 +1,30 @@
+[project]
+name = "eth-aml-2026-task2"
+version = "0.1.0"
+description = "Experiment repo for ETH AML 2026 project task 2 (video object segmentation)"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pandas",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+train = [
+    "torch",
+    "scikit-learn",
+]
+viz = [
+    "matplotlib",
+    "scikit-image",
+]
+dev = [
+    "pytest",
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
