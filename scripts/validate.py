@@ -58,6 +58,16 @@ def main() -> int:
         "epochs=3, size=96 (explicit flags still win).",
     )
     parser.add_argument("--data-dir", default=str(data_dir()))
+    parser.add_argument(
+        "--dump-dir",
+        default=None,
+        help="If set, save per-video error breakdown, overlay PNGs, and npz dumps here.",
+    )
+    parser.add_argument(
+        "--gif",
+        action="store_true",
+        help="Also write a full-video animated GIF per validation video (requires --dump-dir).",
+    )
     args = parser.parse_args()
 
     params = json.loads(args.params)
@@ -96,7 +106,8 @@ def main() -> int:
         f"(folds={folds}, seed={args.seed}, metric={args.metric}, params={params})"
     )
     results, summary = cross_validate(
-        factory, items, n_folds=folds, seed=args.seed, metric=args.metric, verbose=True
+        factory, items, n_folds=folds, seed=args.seed, metric=args.metric, verbose=True,
+        dump_dir=args.dump_dir, gif=args.gif,
     )
     print(
         f"\nCV {args.metric}: median={summary['median']:.4f}  "

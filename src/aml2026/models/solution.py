@@ -37,7 +37,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from .base import BaseModel, register
+from .base import BaseModel, load_model, register
 
 
 def _device() -> torch.device:
@@ -46,6 +46,20 @@ def _device() -> torch.device:
     if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+_AMATEUR_CACHE: dict[str, list[dict[str, Any]]] = {}
+
+
+def _load_amateur_items() -> list[dict[str, Any]]:
+    """Load (and cache) the amateur training videos for pretraining."""
+    from ..config import TRAIN_PKL, data_dir
+    from ..data import filter_by_dataset, load_train
+
+    path = str(data_dir() / TRAIN_PKL)
+    if path not in _AMATEUR_CACHE:
+        _AMATEUR_CACHE[path] = filter_by_dataset(load_train(path), ["amateur"])
+    return _AMATEUR_CACHE[path]
 
 
 class _DoubleConv(nn.Module):
@@ -105,11 +119,26 @@ class MitralValveModel(BaseModel):
         size: int = 256,
         epochs: int = 50,
         batch_size: int = 8,
-        lr: float = 1e-3,
+        lr: float = 1e-4,
         base: int = 32,
         threshold: float = 0.5,
         seed: int = 0,
         verbose: bool = True,
+        motion: bool = False,
+        loss: str = "bce",
+        alpha: float = 0.7,
+        beta: float = 0.3,
+        smooth: float = 1.0,
+        loss_weight: float = 1.0,
+        clip_grad: float = 0.0,
+        pos_weight: float = 1.0,
+        norm: str = "percentile",
+        pretrain_amateur: bool = False,
+        pretrain_epochs: int = 20,
+        pretrain_lr: float = 1e-3,
+        pretrained_path: str | None = None,
+        crop: bool = False,
+        crop_margin: float = 0.4,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -121,48 +150,110 @@ class MitralValveModel(BaseModel):
         self.threshold = threshold
         self.seed = seed
         self.verbose = verbose
+        self.motion = motion
+        self.loss = loss
+        self.alpha = alpha
+        self.beta = beta
+        self.smooth = smooth
+        self.loss_weight = loss_weight
+        self.clip_grad = clip_grad
+        self.pos_weight = pos_weight
+        self.norm = norm
+        self.pretrain_amateur = pretrain_amateur
+        self.pretrain_epochs = pretrain_epochs
+        self.pretrain_lr = pretrain_lr
+        self.pretrained_path = pretrained_path
+        self.crop = crop
+        self.crop_margin = crop_margin
         self.device = _device()
-        self.model = _UNet(in_ch=1, out_ch=1, base=base).to(self.device)
+        in_ch = 2 if motion else 1
+        torch.manual_seed(seed)
+        self.model = _UNet(in_ch=in_ch, out_ch=1, base=base).to(self.device)
 
     # ------------------------------------------------------------------
     # Training
     # ------------------------------------------------------------------
     def fit(self, train_items: list[dict[str, Any]]) -> "MitralValveModel":
+        if self.pretrained_path:
+            if self.verbose:
+                print(f"    [load] pretrained weights from {self.pretrained_path}")
+            self._load_pretrained(self.pretrained_path)
+        elif self.pretrain_amateur:
+            if self.verbose:
+                print(f"    [pretrain] amateur videos ({self.pretrain_epochs} epochs)...")
+            self._train(_load_amateur_items(), self.pretrain_epochs, lr=self.pretrain_lr)
+        self._train(train_items, self.epochs, lr=self.lr)
+        return self
+
+    def _load_pretrained(self, path: str) -> None:
+        pretrained = load_model(path)
+        self.model.load_state_dict(pretrained.model.to(self.device).state_dict())
+
+    def _build_xy(
+        self, items: list[dict[str, Any]]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         xs: list[torch.Tensor] = []
         ys: list[torch.Tensor] = []
-
-        for item in train_items:
+        for item in items:
             video = item["video"]
             label = item["label"]
+            h, w = video.shape[:2]
+            med, clip = self._motion_context(video) if self.motion else (None, None)
             for frame in item["frames"]:
-                xs.append(self._preprocess(video[:, :, frame]))
-                ys.append(self._preprocess_mask(label[:, :, frame]))
-
+                f = video[:, :, frame]
+                lab = label[:, :, frame]
+                med_crop = med
+                if self.crop:
+                    bounds = self._crop_bounds(lab, h, w)
+                    if bounds is not None:
+                        y0, y1, x0, x1 = bounds
+                        f = f[y0:y1, x0:x1]
+                        lab = lab[y0:y1, x0:x1]
+                        if self.motion:
+                            med_crop = med[y0:y1, x0:x1]
+                xs.append(self._preprocess(f, med_crop, clip))
+                ys.append(self._preprocess_mask(lab))
         if not xs:
             raise ValueError("No labeled frames found in training data.")
+        return torch.cat(xs, dim=0), torch.cat(ys, dim=0)
 
-        xs = torch.cat(xs, dim=0)
-        ys = torch.cat(ys, dim=0)
+    def _train(
+        self,
+        items: list[dict[str, Any]],
+        epochs: int,
+        lr: float | None = None,
+    ) -> None:
+        xs, ys = self._build_xy(items)
 
         torch.manual_seed(self.seed)
         np.random.seed(self.seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        gen = torch.Generator()
+        gen.manual_seed(self.seed)
 
-        loader = DataLoader(TensorDataset(xs, ys), batch_size=self.batch_size, shuffle=True)
-        optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr)
-        criterion = nn.BCEWithLogitsLoss()
+        loader = DataLoader(
+            TensorDataset(xs, ys),
+            batch_size=self.batch_size,
+            shuffle=True,
+            generator=gen,
+        )
+        optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr if lr is None else lr)
 
         self.model.train()
-        for epoch in range(self.epochs):
+        for epoch in range(epochs):
             running = 0.0
             for xb, yb in loader:
                 xb, yb = xb.to(self.device), yb.to(self.device)
                 optimizer.zero_grad()
-                loss = criterion(self.model(xb), yb)
+                loss = self._criterion(self.model(xb), yb)
                 loss.backward()
+                if self.clip_grad > 0:
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.clip_grad)
                 optimizer.step()
                 running += loss.item() * xb.size(0)
-            if self.verbose and (epoch % 5 == 0 or epoch == self.epochs - 1):
-                print(f"    epoch {epoch:3d}: loss {running / len(xs):.5f}")
+            if self.verbose and (epoch % 5 == 0 or epoch == epochs - 1):
+                print(f"    epoch {epoch:3d}: loss {running / xs.shape[0]:.5f}")
 
         return self
 
@@ -170,32 +261,188 @@ class MitralValveModel(BaseModel):
     # Inference
     # ------------------------------------------------------------------
     def predict(self, video: np.ndarray, box: np.ndarray | None = None) -> np.ndarray:
-        """Segment every frame; returns an ``(H, W, T)`` boolean mask."""
+        """Segment every frame; returns an ``(H, W, T)`` boolean mask.
+
+        With ``crop`` enabled this is a coarse-to-fine pass: a full-frame
+        (coarse) prediction localizes the valve, then the model re-runs on a
+        margin-padded crop (fine) for higher effective resolution. If no region
+        is found, it falls back to the coarse full-frame mask.
+        """
         h, w, t = video.shape
         mask = np.zeros((h, w, t), dtype=bool)
+        med, clip = self._motion_context(video) if self.motion else (None, None)
 
         self.model.eval()
         with torch.no_grad():
             for i in range(t):
-                x = self._preprocess(video[:, :, i])  # (1, 1, size, size)
-                logit = self.model(x)
-                prob = torch.sigmoid(logit)
-                prob = F.interpolate(prob, size=(h, w), mode="bilinear", align_corners=False)
-                mask[:, :, i] = prob[0, 0].cpu().numpy() > self.threshold
+                frame = video[:, :, i]
+                coarse = self._predict_frame(frame, med, clip, h, w)
+
+                if not self.crop:
+                    mask[:, :, i] = coarse > self.threshold
+                    continue
+
+                bounds = self._crop_bounds(coarse > self.threshold, h, w)
+                if bounds is None:
+                    mask[:, :, i] = coarse > self.threshold
+                    continue
+
+                y0, y1, x0, x1 = bounds
+                crop = frame[y0:y1, x0:x1]
+                med_crop = med[y0:y1, x0:x1] if self.motion else None
+                fine = self._predict_frame(crop, med_crop, clip, y1 - y0, x1 - x0)
+
+                prob = coarse
+                prob[y0:y1, x0:x1] = fine
+                mask[:, :, i] = prob > self.threshold
 
         return mask
+
+    def _predict_frame(
+        self,
+        frame: np.ndarray,
+        med: np.ndarray | None,
+        clip: float | None,
+        h: int,
+        w: int,
+    ) -> np.ndarray:
+        """Run the model on one frame and return a ``(h, w)`` probability map."""
+        x = self._preprocess(frame, med, clip)  # (1, C, size, size)
+        logit = self.model(x)
+        prob = torch.sigmoid(logit)
+        new_h, new_w, top, _, left, _ = self._pad_params(h, w)
+        prob = prob[:, :, top : top + new_h, left : left + new_w]
+        prob = F.interpolate(prob, size=(h, w), mode="bilinear", align_corners=False)
+        return prob[0, 0].cpu().numpy()
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
-    def _preprocess(self, frame: np.ndarray) -> torch.Tensor:
-        x = torch.from_numpy(frame.astype(np.float32) / 255.0)
-        x = x[None, None, :, :]
-        x = F.interpolate(x, size=(self.size, self.size), mode="bilinear", align_corners=False)
+    def _crop_bounds(self, mask: np.ndarray, h: int, w: int) -> tuple[int, int, int, int] | None:
+        """Bounding box of ``mask`` expanded by ``crop_margin``, clipped to (h, w).
+
+        Returns ``(y0, y1, x0, x1)`` as slice bounds, or ``None`` if empty.
+        """
+        ys, xs = np.nonzero(mask)
+        if len(xs) == 0:
+            return None
+        y0, y1 = int(ys.min()), int(ys.max())
+        x0, x1 = int(xs.min()), int(xs.max())
+        my = int((y1 - y0 + 1) * self.crop_margin)
+        mx = int((x1 - x0 + 1) * self.crop_margin)
+        y0 = max(0, y0 - my)
+        y1 = min(h - 1, y1 + my)
+        x0 = max(0, x0 - mx)
+        x1 = min(w - 1, x1 + mx)
+        return y0, y1 + 1, x0, x1 + 1
+
+    def _pad_params(self, h: int, w: int) -> tuple[int, int, int, int, int, int]:
+        """Resize-to-fit + pad-to-square transform params for a frame of shape (h, w).
+
+        Resizes so the long side equals ``self.size`` (preserving aspect ratio),
+        then pads the short side to ``self.size`` with zeros (black = background).
+        Returns ``(new_h, new_w, top, bottom, left, right)``.
+        """
+        scale = self.size / max(h, w)
+        new_h = int(round(h * scale))
+        new_w = int(round(w * scale))
+        pad_h = self.size - new_h
+        pad_w = self.size - new_w
+        top = pad_h // 2
+        bottom = pad_h - top
+        left = pad_w // 2
+        right = pad_w - left
+        return new_h, new_w, top, bottom, left, right
+
+    def _resize_pad(self, x: torch.Tensor, mode: str) -> torch.Tensor:
+        _, _, h, w = x.shape
+        new_h, new_w, top, bottom, left, right = self._pad_params(h, w)
+        if mode == "nearest":
+            x = F.interpolate(x, size=(new_h, new_w), mode="nearest")
+        else:
+            x = F.interpolate(x, size=(new_h, new_w), mode="bilinear", align_corners=False)
+        return F.pad(x, (left, right, top, bottom), value=0.0)
+
+    def _preprocess(self, frame: np.ndarray, med: np.ndarray | None = None, clip: float | None = None) -> torch.Tensor:
+        x = torch.from_numpy(self._normalize(frame))
+        if self.motion:
+            m = np.abs(frame.astype(np.float32) - med)
+            m = np.clip(m / clip, 0.0, 1.0)
+            x = torch.stack([x, torch.from_numpy(m.astype(np.float32))], dim=0)  # (2, H, W)
+        else:
+            x = x[None, :, :]  # (1, H, W)
+        x = x[None, :, :, :]  # (1, C, H, W)
+        x = self._resize_pad(x, mode="bilinear")
         return x.to(self.device)
+
+    def _normalize(self, frame: np.ndarray) -> np.ndarray:
+        """Per-frame intensity normalization.
+
+        ``percentile`` (default) clips to the 0.5–99.5 percentile range and scales
+        to [0, 1]; ``standardize`` applies z-scoring; ``none`` is a fixed /255.
+        """
+        x = frame.astype(np.float32)
+        if self.norm == "standardize":
+            mean = x.mean()
+            std = x.std() + 1e-6
+            return (x - mean) / std
+        if self.norm == "percentile":
+            lo = np.percentile(x, 0.5)
+            hi = np.percentile(x, 99.5)
+            return np.clip((x - lo) / (hi - lo + 1e-6), 0.0, 1.0)
+        return x / 255.0
+
+    def _motion_context(self, video: np.ndarray) -> tuple[np.ndarray, float]:
+        """Per-pixel temporal median background + motion-clip value.
+
+        ``motion = |frame - median|``; ``clip`` is the 99.5th percentile of
+        motion over the whole video, used to normalize the motion channel.
+        """
+        v = video.astype(np.float32)
+        med = np.median(v, axis=-1)
+        motion = np.abs(v - med[..., None])
+        clip = float(np.percentile(motion, 99.5))
+        clip = max(clip, 1e-3)
+        return med, clip
 
     def _preprocess_mask(self, mask: np.ndarray) -> torch.Tensor:
         y = torch.from_numpy(mask.astype(np.float32))
         y = y[None, None, :, :]
-        y = F.interpolate(y, size=(self.size, self.size), mode="nearest")
+        y = self._resize_pad(y, mode="nearest")
         return y.to(self.device)
+
+    def _criterion(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Loss dispatch.
+
+        ``bce`` is the original. ``dice`` / ``tversky`` directly optimize IoU-like
+        overlap; ``tversky`` with ``alpha > beta`` up-weights false negatives to
+        counteract under-segmentation. ``bce_dice`` / ``bce_tversky`` combine BCE
+        (stable gradients) with the overlap term. ``pos_weight`` re-weights the
+        positive class in the BCE term (``bce`` / combined losses).
+        """
+        if self.loss == "bce":
+            return self._bce(logits, target)
+
+        prob = torch.sigmoid(logits).view(-1)
+        t = target.view(-1)
+        tp = (prob * t).sum()
+        fp = (prob * (1 - t)).sum()
+        fn = ((1 - prob) * t).sum()
+
+        if self.loss == "dice":
+            dice = (2 * tp + self.smooth) / (2 * tp + fp + fn + self.smooth)
+            return 1.0 - dice
+        if self.loss == "tversky":
+            tv = (tp + self.smooth) / (tp + self.alpha * fn + self.beta * fp + self.smooth)
+            return 1.0 - tv
+        if self.loss == "bce_dice":
+            dice = (2 * tp + self.smooth) / (2 * tp + fp + fn + self.smooth)
+            return self._bce(logits, target) + self.loss_weight * (1.0 - dice)
+        if self.loss == "bce_tversky":
+            tv = (tp + self.smooth) / (tp + self.alpha * fn + self.beta * fp + self.smooth)
+            return self._bce(logits, target) + self.loss_weight * (1.0 - tv)
+        raise ValueError(f"Unknown loss '{self.loss}'")
+
+    def _bce(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        pos_weight = torch.as_tensor(self.pos_weight, dtype=logits.dtype, device=logits.device)
+        return F.binary_cross_entropy_with_logits(logits, target, pos_weight=pos_weight)
